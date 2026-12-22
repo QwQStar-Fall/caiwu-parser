@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-caiwu-parser: 轻量高鲁棒性的 A 股财报三大报表解析器（支持 PDF / Excel / Word）
+caiwu-parser: 轻量高鲁棒性的 A 股财报三大报表解析器（支持年报 / 季报 / 旧准则 CAS 2001 / PDF / Excel / Word）
 """
 import os
 import pandas as pd
 from . import parse_statements as ps
 from . import parse_bank as pb
+from . import parse_cas2001 as pc2001
+from . import item_paths
 from . import pdftext
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 _FIN_NAME_HINTS = (
     "银行", "证券", "保险", "信托", "期货", "券商",
@@ -32,7 +34,7 @@ _PREFERRED_ORDER = [
     "发放贷款和垫款", "吸收存款", "代理买卖证券款", "融出资金", "保险合同负债",
     # 利润表
     "营业总收入", "营业收入", "利息净收入", "手续费及佣金净收入", "保险服务收入", "已赚保费",
-    "营业总成本", "营业成本", "营业税金及附加",
+    "营业总成本", "营业成本", "营业税金及附加", "税金及附加",
     "销售费用", "管理费用", "研发费用", "财务费用", "利息费用", "业务及管理费",
     "其他收益", "投资收益", "公允价值变动收益", "信用减值损失", "资产减值损失", "资产处置收益",
     "营业利润", "营业外收入", "营业外支出", "利润总额", "所得税费用",
@@ -43,6 +45,9 @@ _PREFERRED_ORDER = [
     "筹资现金流入", "筹资现金流出", "筹资现金流净额",
     "现金净增加额", "期初现金余额", "期末现金余额",
 ]
+
+_STD_COLS = ["公司", "年度", "标准项目", "金额"]
+_PROV_OUT_COLS = ["公司", "年度", "标准项目", "金额", "页码", "原表", "原名", "原值", "行框"]
 
 
 def is_financial(company_or_filename="", file_path=None):
@@ -58,20 +63,42 @@ def is_financial(company_or_filename="", file_path=None):
     return False
 
 
-def parse_report(file_path, company=None, is_fin=None):
+def is_cas2001(file_path):
+    """判断 PDF 是否属于 2001 企业会计制度（2001–2006 旧会计准则）。"""
+    if not file_path or not os.path.isfile(file_path) or not file_path.lower().endswith(".pdf"):
+        return False
+    return bool(pc2001.is_cas2001(file_path))
+
+
+def parse_report(
+    file_path,
+    company=None,
+    is_fin=None,
+    fin_kind=None,
+    standard=None,
+    with_provenance=False,
+):
     """
-    解析单份 A 股财务报告文件（支持原生 PDF / Excel .xlsx / Word .docx）。
+    解析单份 A 股财务报告文件（支持原生 PDF / Excel .xlsx / Word .docx；
+    自动识别年报 FY 与季报 Q1/H1/Q3，及 2001–2006 旧会计准则 CAS 2001）。
 
     参数:
         file_path (str): 报表文件路径
         company (str, optional): 公司名称；若不传则自动从文件名提取
         is_fin (bool, optional): 是否为金融企业（银行/证券/保险），默认自动识别
+        fin_kind (str, optional): 指定金融子类 ("bank" / "insurance" / "securities")
+        standard (str, optional): 会计准则 ("auto" / "cas2007" / "cas2001")，默认自动识别
+        with_provenance (bool): 是否在返回 DataFrame 中保留页码、原表、原科目、原值等溯源列
 
     返回:
         dict: {
             "company": str,               # 公司名称
             "is_financial": bool,         # 是否按金融企业准则解析
-            "data": pandas.DataFrame,     # 标准列: ["公司", "年度", "标准项目", "金额"]（单位统一为元）
+            "fin_kind": str | None,       # 金融子类: bank / insurance / securities / None
+            "period": str,                # 报告期间: FY / Q1 / H1 / Q3
+            "report_year": int | None,    # 报告年度
+            "standard": str,              # 会计准则: CAS2007 / CAS2001
+            "data": pandas.DataFrame,     # 标准长表（默认 4 列；with_provenance=True 时含溯源列）
             "checks": list[tuple],        # 恒等式校验结果: [(规则说明, 是否通过, 差额), ...]
             "is_valid": bool,             # 是否全部通过会计恒等式校验
             "logs": list[str],            # 解析过程与单位校正日志
@@ -83,35 +110,62 @@ def parse_report(file_path, company=None, is_fin=None):
     base = os.path.splitext(os.path.basename(file_path))[0]
     co = company or base.split("_")[0].split("：")[0].split(":")[0].strip()
 
-    if is_fin is None:
+    std_req = (standard or "auto").strip().lower()
+    if std_req not in ("auto", "cas2007", "cas2001"):
+        raise ValueError(f"不支持的 standard 参数: {standard}（可选: auto / cas2007 / cas2001）")
+
+    is_pdf = file_path.lower().endswith(".pdf")
+    use_cas2001 = (std_req == "cas2001") or (std_req == "auto" and is_pdf and pc2001.is_cas2001(file_path))
+
+    if fin_kind is not None:
+        is_fin = True
+    elif is_fin is None:
         is_fin = is_financial(co, file_path=file_path) or is_financial(base)
 
-    if is_fin:
-        df, logs = pb.parse(file_path, company=co)
+    if use_cas2001:
+        df, logs = pc2001.parse(file_path, company=co)
+        df = pc2001.finish(df)
+        checks = pc2001.validate(df)
+        used_standard = "CAS2001"
+        used_fin_kind = None
+    elif is_fin and is_pdf:
+        df, logs = pb.parse(file_path, company=co, kind=fin_kind)
         df = pb.finish(df)
         checks = pb.validate(df)
+        used_standard = "CAS2007"
+        used_fin_kind = df.attrs.get("fin_kind") or fin_kind
     else:
         df, logs = ps.parse(file_path, company=co)
         df = ps.finish(df)
         checks = ps.validate(df)
+        used_standard = "CAS2007"
+        used_fin_kind = None
 
-    if df.empty and file_path.lower().endswith(".pdf"):
+    period = df.attrs.get("period") or "FY"
+    report_year = df.attrs.get("report_year")
+
+    if df.empty and is_pdf:
         pgs = pdftext.pages(file_path)
         if pgs and sum(n for n, _ in pgs[:min(20, len(pgs))]) < 200:
             logs.append("提示: 该 PDF 疑似纯图片扫描件（无原生文字层），轻量开源引擎仅解析原生 PDF / Excel / Word")
 
-    # 确保输出列严格为干净的四列
-    std_cols = ["公司", "年度", "标准项目", "金额"]
+    attrs = dict(df.attrs)
+    out_cols = _PROV_OUT_COLS if with_provenance else _STD_COLS
     if not df.empty:
-        df = df[[c for c in std_cols if c in df.columns]].reset_index(drop=True)
+        df = df[[c for c in out_cols if c in df.columns]].reset_index(drop=True)
     else:
-        df = pd.DataFrame(columns=std_cols)
+        df = pd.DataFrame(columns=out_cols)
+    df.attrs.update(attrs)
 
     is_valid = bool(checks) and all(c[1] for c in checks)
 
     return {
         "company": co,
         "is_financial": bool(is_fin),
+        "fin_kind": used_fin_kind,
+        "period": period,
+        "report_year": report_year,
+        "standard": used_standard,
         "data": df,
         "checks": checks,
         "is_valid": is_valid,
@@ -140,10 +194,11 @@ def pivot_report(res_or_df, unit=1.0, decimals=None):
     rest = [k for k in piv.index if k not in ordered]
     piv = piv.loc[ordered + rest]
     if unit and unit != 1.0:
-        piv = piv / float(unit)
+        non_per_share = ~piv.index.isin(item_paths.PER_SHARE_ITEMS)
+        piv.loc[non_per_share] = piv.loc[non_per_share] / float(unit)
     if decimals is not None:
         piv = piv.round(decimals)
     return piv
 
 
-__all__ = ["parse_report", "pivot_report", "is_financial", "__version__"]
+__all__ = ["parse_report", "pivot_report", "is_financial", "is_cas2001", "__version__"]

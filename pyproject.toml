@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "caiwu-parser"
-version = "0.1.0"
-description = "轻量、高鲁棒性的 A 股上市公司财报三大报表解析器（支持原生 PDF / Excel / Word，内置会计恒等式校验）"
+version = "0.2.0"
+description = "轻量、高鲁棒性的 A 股上市公司财报三大报表解析器（支持年报/季报、CAS 2001 旧准则、原生 PDF / Excel / Word，内置会计恒等式校验与页码溯源）"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.8"
@@ -19,11 +19,13 @@ keywords = [
     "finance",
     "accounting",
     "annual-report",
+    "quarterly-report",
     "a-share",
     "pdf-parser",
     "financial-statements",
     "财报解析",
-    "A股年报"
+    "A股年报",
+    "A股季报"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -48,12 +50,15 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://star-fall.159911.xyz/lab/"
+Homepage = "https://qwq-starfall.cn/lab/"
 Repository = "https://github.com/QwQStar-Fall/caiwu-parser"
-Demo = "https://lab.159911.xyz"
+Demo = "https://lab.qwq-starfall.cn"
 
 [project.scripts]
 caiwu-parser = "caiwu_parser.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["caiwu_parser*"]
+
+[tool.setuptools.package-data]
+caiwu_parser = ["config/*.json"]

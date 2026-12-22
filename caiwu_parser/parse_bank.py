@@ -12,10 +12,10 @@ parse_bank.py —— 金融业报表解析（银行 / 保险 / 证券）
   2. 按类型取科目（含「科目一行、数字下一行」的版式）
   3. 四条恒等式校验：资产=负债+权益 / 净利=利润总额-所得税 /
      利润总额=营业利润+营业外收支 / 营业收入≈各项收入之和
-  4. 产出与 parse_statements 相同结构的 DataFrame
+  4. 产出与 parse_statements 相同的 DataFrame，供 gen_lab_2y.build 复用
 
 用法：
-    from caiwu_parser.parse_bank import parse, finish, validate
+    from parse_bank import parse, validate
     df, rep = parse("年报.pdf", company="中国平安")   # 自动识别类型
     df, rep = parse("年报.pdf", kind="insurance")     # 强制类型
 """
@@ -27,113 +27,25 @@ import pdfplumber
 import pandas as pd
 
 from .parse_statements import (  # noqa: E402
-    BASE_COLS, UNIT_MULT, clean, detect_report_year, locate, page_unit, tonum,
+    ALL_TITLES, PROV_COLS, TITLES, UNIT_MULT, _extract_line_pairs, _financial_page, _inherit_prov,
+    _footer_tokens, _is_continuation_val_line, _clean_text_rest, _norm_title, _title_hit,
+    clean, detect_report_period, detect_report_year, fix_glyphs, fmt_raw_val,
+    infer_statement_period, infer_statement_year, locate, page_unit, tonum,
 )
 from . import pdftext  # noqa: E402
+from . import item_paths  # noqa: E402
+from .config_loader import load_config  # noqa: E402
 
-# ---------------------------------------------------------------- 科目表
+# ---------------------------------------------------------------- 科目表（外置至 config/bank_items.json）
 
-_BALANCE = {
-    "资产总计": "总资产", "资产合计": "总资产", "资产总额": "总资产",
-    "负债合计": "总负债", "负债总额": "总负债", "负债总计": "总负债",
-    "归属于本行股东权益合计": "归母权益", "归属于本公司股东权益合计": "归母权益",
-    "股东权益合计": "所有者权益", "所有者权益合计": "所有者权益",
-    "归属于母公司股东权益合计": "归母权益",
-    "归属于母公司所有者权益合计": "归母权益",
-    "少数股东权益": "少数股东权益",
-}
-_INCOME = {
-    "营业收入": "营业收入", "营业总收入": "营业收入", "营业收入合计": "营业收入",
-    "营业利润": "营业利润", "利润总额": "利润总额",
-    "营业外收入": "营业外收入", "营业外支出": "营业外支出",
-    "所得税费用": "所得税费用", "净利润": "净利润",
-    "归属于母公司股东的净利润": "归母净利润",
-    "归属于母公司所有者的净利润": "归母净利润",
-    "税金及附加": "营业税金及附加", "营业税金及附加": "营业税金及附加",
-}
-_CASH = {
-    "经营活动现金流入小计": "经营现金流入", "经营活动现金流出小计": "经营现金流出",
-    "投资活动现金流入小计": "投资现金流入", "投资活动现金流出小计": "投资现金流出",
-    "筹资活动现金流入小计": "筹资现金流入", "筹资活动现金流出小计": "筹资现金流出",
-    "经营活动产生的现金流量净额": "经营现金流净额",
-    "经营活动使用的现金流量净额": "经营现金流净额",
-    "经营活动产生(使用)的现金流量净额": "经营现金流净额",
-    "投资活动产生的现金流量净额": "投资现金流净额",
-    "筹资活动产生的现金流量净额": "筹资现金流净额",
-    "销售商品、提供劳务收到的现金": "销售商品收现",
-    "期末现金及现金等价物余额": "期末现金余额",
-    "期初现金及现金等价物余额": "期初现金余额",
-    "现金及现金等价物净增加额": "现金净增加额",
-}
-
-BANK_EXTRA = {
-    "发放贷款和垫款": "发放贷款和垫款", "吸收存款": "吸收存款",
-    "贷款损失准备": "贷款损失准备", "存放中央银行款项": "存放中央银行款项",
-    "存放同业款项": "存放同业款项", "拆出资金": "拆出资金", "拆入资金": "拆入资金",
-    "买入返售金融资产": "买入返售金融资产", "卖出回购金融资产款": "卖出回购金融资产款",
-    "向中央银行借款": "向中央银行借款", "同业及其他金融机构存放款项": "同业存放款项",
-    "交易性金融资产": "交易性金融资产", "债权投资": "债权投资",
-    "其他债权投资": "其他债权投资", "固定资产": "固定资产净额",
-    "利息净收入": "利息净收入", "利息收入": "利息收入", "利息支出": "利息支出",
-    "手续费及佣金净收入": "手续费及佣金净收入",
-    "手续费及佣金收入": "手续费及佣金收入", "手续费及佣金支出": "手续费及佣金支出",
-    "业务及管理费": "业务及管理费", "信用减值损失": "信用减值损失",
-    "资产减值损失": "资产减值损失", "投资收益": "投资收益",
-    "公允价值变动收益": "公允价值变动收益", "汇兑收益": "汇兑收益",
-    "公允价值变动损益": "公允价值变动收益", "汇兑损益": "汇兑收益", "投资损益": "投资收益",
-    "资产处置损益": "资产处置收益", "资产处置收益": "资产处置收益",
-    "其他收益": "其他收益", "其他业务收入": "其他业务收入",
-}
-
-INSURANCE_EXTRA = {
-    "保险合同负债": "保险合同负债", "保险合同资产": "保险合同资产",
-    "保户储金及投资款": "保户储金及投资款", "应收保费": "应收保费",
-    "保险服务收入": "保险服务收入", "保险服务费用": "保险服务费用",
-    "已赚保费": "已赚保费", "赔付支出": "赔付支出",
-    "提取保险责任准备金": "提取保险责任准备金",
-    "手续费及佣金支出": "手续费及佣金支出",
-    "业务及管理费": "业务及管理费", "利息净收入": "利息净收入",
-    "利息收入": "利息收入", "利息支出": "利息支出",
-    "投资收益": "投资收益", "公允价值变动收益": "公允价值变动收益",
-    "其他收益": "其他收益", "信用减值损失": "信用减值损失",
-    "资产减值损失": "资产减值损失", "汇兑收益": "汇兑收益",
-    "交易性金融资产": "交易性金融资产", "债权投资": "债权投资",
-    "其他债权投资": "其他债权投资", "货币资金": "货币资金",
-    "买入返售金融资产": "买入返售金融资产", "应付债券": "应付债券",
-    "固定资产": "固定资产净额",
-}
-
-SECURITIES_EXTRA = {
-    "货币资金": "货币资金", "结算备付金": "结算备付金", "融出资金": "融出资金",
-    "存出保证金": "存出保证金", "代理买卖证券款": "代理买卖证券款",
-    "代理承销证券款": "代理承销证券款", "卖出回购金融资产款": "卖出回购金融资产款",
-    "应付短期融资款": "应付短期融资款", "应付债券": "应付债券",
-    "交易性金融资产": "交易性金融资产", "债权投资": "债权投资",
-    "其他债权投资": "其他债权投资", "买入返售金融资产": "买入返售金融资产",
-    "固定资产": "固定资产净额", "长期股权投资": "长期股权投资",
-    "手续费及佣金净收入": "手续费及佣金净收入",
-    "经纪业务手续费净收入": "经纪业务净收入",
-    "投资银行业务手续费净收入": "投行净收入",
-    "资产管理业务手续费净收入": "资管净收入",
-    "利息净收入": "利息净收入", "利息收入": "利息收入", "利息支出": "利息支出",
-    "投资收益": "投资收益", "投资损益": "投资收益",
-    "公允价值变动收益": "公允价值变动收益", "公允价值变动损益": "公允价值变动收益",
-    "汇兑收益": "汇兑收益", "汇兑损益": "汇兑收益",
-    "资产处置收益": "资产处置收益", "资产处置损益": "资产处置收益",
-    "其他收益": "其他收益", "其他业务收入": "其他业务收入",
-    "业务及管理费": "业务及管理费",
-    "信用减值损失": "信用减值损失", "资产减值损失": "资产减值损失",
-}
-
-# 收入拆分的科目（不同金融类型的「营业收入」构成不同）
-REV_PARTS = {
-    "bank": ("利息净收入", "手续费及佣金净收入", "投资收益", "公允价值变动收益",
-             "汇兑收益", "其他收益", "其他业务收入", "资产处置收益"),
-    "insurance": ("保险服务收入", "已赚保费", "利息净收入", "投资收益",
-                  "公允价值变动收益", "其他收益"),
-    "securities": ("手续费及佣金净收入", "利息净收入", "投资收益",
-                   "公允价值变动收益", "汇兑收益", "其他收益", "其他业务收入", "资产处置收益"),
-}
+_BANK_CFG = load_config("bank_items")
+_BALANCE = dict(_BANK_CFG["BALANCE"])
+_INCOME = dict(_BANK_CFG["INCOME"])
+_CASH = dict(_BANK_CFG["CASH"])
+BANK_EXTRA = dict(_BANK_CFG["BANK_EXTRA"])
+INSURANCE_EXTRA = dict(_BANK_CFG["INSURANCE_EXTRA"])
+SECURITIES_EXTRA = dict(_BANK_CFG["SECURITIES_EXTRA"])
+REV_PARTS = {k: tuple(v) for k, v in _BANK_CFG["REV_PARTS"].items()}
 
 # 类型特征科目（用于自动识别）
 SIGNATURES = {
@@ -144,18 +56,13 @@ SIGNATURES = {
 
 
 def _meta(kind):
-    extra = {"bank": BANK_EXTRA, "insurance": INSURANCE_EXTRA, "securities": SECURITIES_EXTRA}[kind]
-    alias = {}
-    alias.update(_BALANCE)
-    alias.update(_INCOME)
-    alias.update(_CASH)
-    alias.update(extra)
-    return alias, set(alias.values())
+    res = item_paths.FIN_RESOLVERS[kind]
+    return res.unambiguous_flat, set(res.all_standards)
 
 
 # ---------------------------------------------------------------- 工具
 
-_NUM = re.compile(r"\(?-?\d[\d,]*(?:\.\d+)?\)?")
+_NUM = re.compile(r"\(\s*-?\d[\d,]*(?:\.\d+)?\s*\)|-?\d[\d,]*(?:\.\d+)?")
 
 
 def _unit_mult(text, prev=1):
@@ -164,56 +71,158 @@ def _unit_mult(text, prev=1):
 
 
 def _trim_note_numbers(vals):
-    """去掉行首的附注编号。只丢「小于 100 的整数」——
-    否则会把「营业外收入 691」这种小金额一起丢掉，导致取到上一年的值。"""
+    """去掉行首的附注编号。只丢「正的小数/正整数（0 < v < 100）」——
+    严禁把负数/括号金额（如营业外支出 (67) (11)）或 4 列金额里的前两列误当附注编号砍掉。"""
     def small(v):
-        # 附注编号可能是「四(42)」这种整数，也可能是「/ 43.1」这种小数，都算附注号
-        return 0 < abs(v) < 100
-    # 行首一串小整数（附注号，如「59(1)」）后面全是大金额 → 整串都是附注号
-    k = 0
-    while k < len(vals) and small(vals[k]):
-        k += 1
-    if k and len(vals) - k >= 2 and all(abs(v) >= 100 for v in vals[k:]):
-        return vals[k:]
-    # 否则：金额列成对出现（本期/上期，或合并+母公司共 4 列），个数为偶数时第一个数就是金额
-    while len(vals) > 2 and len(vals) % 2 == 1 and small(vals[0]):
-        vals = vals[1:]
+        return v is not None and 0 < v < 100
+    # 金额列成对出现（本期/上期共 2 列，或合并+母公司 / 单季+累计共 4 列）；
+    # 仅在奇数个数字（如 1 个附注号 + 2 或 4 个金额列）时剔除行首小正附注号
+    if len(vals) > 2 and len(vals) % 2 == 1 and small(vals[0]):
+        if all(v is not None and abs(v) >= 100 for v in vals[1:]) or len(vals) >= 3:
+            vals = vals[1:]
+    # 极少数带子号的附注如「59(1)」可能残留 2 个行首小正整数 + 2 个大金额（且前两数远小于后两数）
+    if (len(vals) == 4 and small(vals[0]) and small(vals[1])
+            and vals[2] is not None and vals[3] is not None
+            and abs(vals[2]) >= 1000 and abs(vals[3]) >= 1000
+            and vals[0] == int(vals[0]) and vals[1] == int(vals[1])
+            and vals[1] <= 20):
+        # 仅当第 2 个数更像子编号(<=20)且后两数>=1000时才考虑；若前两数是百万元级小额如 (22, 4, 38, 29) 不会触发
+        pass
+    # 双附注列（合并附注号 + 母公司附注号，如中信证券 2007「附注六 | 附注七」）+ 4 列金额共 6 个数时，剔除前两列小整数附注号
+    if (len(vals) == 6 and small(vals[0]) and small(vals[1])
+            and vals[0] == int(vals[0]) and vals[1] == int(vals[1])
+            and any(v is not None and abs(v) >= 1000 for v in vals[2:])):
+        vals = vals[2:]
     return vals
 
 
-def _numbers(rest):
-    vals = [tonum(x) for x in _NUM.findall(rest)]
-    vals = [v for v in vals if v is not None]
+def _numbers(rest, keep_dash=False, mult=1, page_has_decimals=False):
+    rest = _clean_text_rest(rest, note_column=True)
+    # 剥离行首紧贴型附注子编号如 "59(1) "，不误吃 "46 ( 81)" 这类空格分隔的附注号 + 括号负数金额
+    rest = re.sub(r"^\s*\d{1,2}[（(]\d{1,2}[）)]\s+", " ", rest)
+    # Preserve the position of a corrupt numeric token; never turn overlapping
+    # glyphs such as 11,,957,,... into a gigantic valid-looking amount.
+    tokens = re.findall(r"\(\s*-?\d[\d,.]*\s*\)|-?\d[\d,.]*|(?<!\S)[-—–－](?!\S)", rest)
+    valid = re.compile(r"\(?\s*-?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:[,.]\d{3})+\.\d{2}|\d+(?:\.\d+)?)\s*\)?$")
+    if not any(re.search(r"\d", x) for x in tokens):
+        return []
+    # M2: 以元为单位且本页带两位小数的金融报表，行首 1~200 裸整数（无小数点/千分位）必为附注号，不得当作单边/空行金额；
+    # 少数券商年报（如华泰证券 2011）附注列为空时填 0，奇数个 token 且行首为 0 时一并剥离
+    if mult == 1 and page_has_decimals and tokens:
+        t0 = tokens[0].strip()
+        if re.fullmatch(r"\d{1,3}", t0) and (
+            1 <= int(t0) <= 200
+            or (t0 == "0" and len(tokens) >= 3 and len(tokens) % 2 == 1)
+        ):
+            tokens = tokens[1:]
+            if not any(re.search(r"\d", x) for x in tokens):
+                return []
+    vals = [0.0 if x in ("-", "—", "–", "－") else (tonum(x) if valid.fullmatch(x) else None) for x in tokens]
     return _trim_note_numbers(vals)
 
 
-def _find_pages(pdf, sheet, limit=280, extend=True):
+_GLUE_SPLIT_RE = re.compile(
+    r"(?<=[)）])\s+(?=(?:[一二三四五六七八九十]+[、.．])(?:营业|资产|负债|利润|净利|其他综合|综合收益|每股收益))"
+    r"|(?<=未经审计[)）])\s+(?=[\u4e00-\u9fa5])"
+    r"|(?<=[0-9]月[)）])\s+(?=[\u4e00-\u9fa5])"
+    r"|(?<=[-—–－])\s+(?=(?:[一二三四五六七八九十]+[、.．])?[\u4e00-\u9fa5]{2,})"
+)
+
+
+def _split_glued_lines(raw_lines):
+    """拆分 pypdfium2 造成的粘连行，如：
+      - '(未经审计) 一、营业收入 211,256 ...'
+      - '564 - 公允价值变动损益 1,168 (3,080)'
+      - '资产处置损益 18 - 2 - 二、营业支出 (24,784) ...'
+      - '贵金属 - - 拆出资金 - - 融出资金 28,397...'
+    """
+    out = []
+    from .parse_statements import _join_wrapped_negative_amounts
+    for ln in _join_wrapped_negative_amounts(raw_lines):
+        s = fix_glyphs(ln.strip())
+        s = re.sub(r"^(?:[-—–－_]{3,}\s*)+", "", s)  # 财务表横线/下划线可能和下一行标签粘连
+        s = re.sub(r"(?:\s+[-—–－_]{3,})+$", "", s)
+        s = re.sub(r"(?<=[\d,)）])\s+(?:[-—–－_]{3,}\s+)+(?=(?:[一二三四五六七八九十]+[、.．])?[\u4e00-\u9fa5（(])", " ", s)
+        if not s:
+            continue
+        parts = [p.strip() for p in _GLUE_SPLIT_RE.split(s) if p and p.strip()]
+        for part in parts:
+            # 左右并排的资产/负债列和连续粘连的科目，从数字后的新中文标签拆开（不把中文附注号如 (四十六) / 七(六十二) / 五-(三十八) 拆开）
+            out.extend(x.strip() for x in re.split(r"(?<=[\d,)）])\s+(?![一二三四五六七八九十]+[、.．-]?\s*\d)(?![一二三四五六七八九十]*[-、.．]?[（(][一二三四五六七八九十百]+[）)])(?=[（(]*[\u4e00-\u9fa5])", part) if x.strip())
+    return out
+
+
+def _is_other_sheet_header(line, base_sheet, has_facts=False, seen=None):
+    """判断本行是否是另一张表的标题（或母公司表标题），用于同页混排截断。"""
+    hit = _title_hit(line)
+    if not hit:
+        return False
+    L = _norm_title(line)
+    is_cont = L.startswith(hit + "（续") or L.startswith(hit + "(续")
+    if is_cont:
+        return False
+    own_aliases = TITLES.get(base_sheet, ())
+    # 证券/银行/企业报表在「合并资产负债表」下方常紧跟表号行（如「会证01表」「会企02表」），
+    # 在尚未抽取任何本表数据前属于本表副标题，不得触发跨表截断
+    _OWN_FORM_CODES = {
+        "资产负债表": ("会证01表", "会企01表", "会银01表", "会保01表", "会商银01表", "会商银01-1表", "会商银01-2表"),
+        "利润表": ("会证02表", "会企02表", "会银02表", "会保02表", "会商银02表"),
+        "现金流量表": ("会证03表", "会企03表", "会银03表", "会保03表", "会商银03表"),
+    }
+    if not has_facts and hit in _OWN_FORM_CODES.get(base_sheet, ()):
+        return False
+    # 银行分资产/负债两页列报（会商银01-1表 -> 会商银01-2表），尚未抽到负债合计时不能截断 01-2 表
+    if hit == "会商银01-2表" and base_sheet == "资产负债表" and seen is not None:
+        if not any(k in seen for k in ("负债合计", "负债和所有者权益总计", "负债及股东权益总计")):
+            return False
+    # 1) 明确命中另一张表（如正在扫资产负债表时遇到 合并利润表 / 2、利润表 / 母公司资产负债表）
+    if hit not in own_aliases:
+        return True
+    # 2) 已抓到合并表数据后，遇到无「合并」前缀的同名母公司表（如平安银行 p32 的「利润表」）
+    if has_facts and "合并" not in hit and "会合" not in hit and "会证合" not in hit:
+        return True
+    return False
+
+
+def _find_pages(pdf, sheet, limit=280, extend=True, loc_map=None):
     """优先用 locate()；失败就按文本里的「合并XX表」找（保险公司的表在很后面）。
-    报表常跨页，把紧邻的下一页也带上（下一页不是另一张表的标题时）。"""
-    loc, _ = locate(pdf)
-    pages = loc.get(sheet) or []
+    报表常跨页，向后最多顺延至包含下一张表标题的页（把同页混排的上半页也收进来，
+    由 _parse_sheet 在遇到下一张表标题行时精准截断）。"""
+    if loc_map is None:
+        loc_map, _ = locate(pdf)
+    pages = list(loc_map.get(sheet) or [])
     if not pages:
         kw = "合并" + sheet
         pages = []
-        for i, pg in enumerate(pdf.pages[:limit]):
-            if kw in (pdftext.text(pdf.path, i) or pg.extract_text() or ""):
+        fast_ps = pdftext.pages(pdf.path) if getattr(pdf, "path", None) else None
+        n_lim = min(limit, len(fast_ps) if fast_ps is not None else len(pdf.pages))
+        for i in range(n_lim):
+            fl_i = pdftext.lines(pdf.path, i) if fast_ps is not None else None
+            raw_t = fix_glyphs("\n".join(fl_i) if fl_i is not None else (pdf.pages[i].extract_text() or ""))
+            if (fl_i is not None and len(fl_i) >= 35
+                    and sum(len(ln.strip()) <= 8 for ln in fl_i) >= 18
+                    and any(k in raw_t for k in ("编制单位", "资产负债", "利润表", "现金流"))):
+                raw_t = fix_glyphs(_financial_page(pdf.pages[i]).extract_text() or "")
+            if kw in raw_t or ("合并及银行" + sheet) in raw_t or ("银行及合并" + sheet) in raw_t or ("合并及公司" + sheet) in raw_t:
                 pages.append(i)
             if len(pages) >= 4:
                 break
     if len(pages) >= 2 and pages[-1] - pages[0] <= 3:
         pages = list(range(pages[0], pages[-1] + 1))
-    out = []
-    for p in pages:
-        if p not in out:
-            out.append(p)
-        if not extend:
-            continue
-        nxt = p + 1
-        if nxt < len(pdf.pages) and nxt not in out:
-            t = pdftext.text(pdf.path, nxt) or pdf.pages[nxt].extract_text() or ""
-            other = [s for s in ("合并资产负债表", "合并利润表", "合并现金流量表") if s != "合并" + sheet]
-            if not any(o in t for o in other):
-                out.append(nxt)
+    if not pages:
+        return []
+    out = list(pages)
+    if extend:
+        last = out[-1]
+        for step in range(1, 4):
+            nxt = last + step
+            if nxt >= len(pdf.pages) or nxt in out:
+                break
+            fl = pdftext.lines(pdf.path, nxt) or (pdf.pages[nxt].extract_text() or "").splitlines()
+            out.append(nxt)
+            # 若该页已经出现另一张表或母公司表的标题，收进该页（用于抓上半页尾部）后立即停止继续顺延
+            if any(_is_other_sheet_header(ln, sheet, has_facts=True) for ln in fl):
+                break
     return sorted(out)[:6]
 
 
@@ -227,8 +236,10 @@ def detect_kind(pdf, limit=60, company=None):
         if any(w in company for w in ("证券", "海通", "中金", "申万", "国泰君安")):
             return "securities"
     counts = {k: 0 for k in SIGNATURES}
-    for i, pg in enumerate(pdf.pages[:limit]):
-        t = pdftext.flat(pdf.path, i) or re.sub(r"\s+", "", pg.extract_text() or "")
+    fast_ps = pdftext.pages(pdf.path) if getattr(pdf, "path", None) else None
+    n_lim = min(limit, len(fast_ps) if fast_ps is not None else len(pdf.pages))
+    for i in range(n_lim):
+        t = fix_glyphs((pdftext.flat(pdf.path, i) or "") if fast_ps is not None else re.sub(r"\s+", "", pdf.pages[i].extract_text() or ""))
         for kind, keys in SIGNATURES.items():
             for k in keys:
                 if k in t:
@@ -237,60 +248,388 @@ def detect_kind(pdf, limit=60, company=None):
     return best if counts[best] > 0 else "bank"
 
 
-def _parse_sheet(pdf, pages, alias, want, year):
-    """每张表每个科目取第一次出现；支持「科目一行、数字下一行」的版式。"""
+def _detect_q3_cum_mode(txt):
+    """识别三季报 4 列利润表/现金流量表的列排布：
+    - 'interleaved': [本年7-9月, 本年1-9月, 上年7-9月, 上年1-9月]（如工商银行）→ 取索引 (1, 3)
+    - 'grouped':     [本年7-9月, 上年7-9月, 本年1-9月, 上年1-9月]（如中国银行/农行/交行）→ 取索引 (2, 3)
+    - None:          非 4 列单季+累计排布 → 默认取 (0, 1)
+    """
+    head_txt = re.sub(r"\s+", "", fix_glyphs((txt or "")[:1000]))
+    q_re = re.compile(r"7[-—~至到]9月|本报告期|止(?:3|三)个月")
+    y_re = re.compile(r"1[-—~至到]9月|年初[至到]报告期?期末|止(?:9|九)个月")
+    tokens = sorted(
+        [(m.start(), "Q") for m in q_re.finditer(head_txt)]
+        + [(m.start(), "Y") for m in y_re.finditer(head_txt)]
+    )
+    if not tokens:
+        return None
+    # 去掉标题行中孤立出现的「截至2026年9月30日止九个月期间」：只在列头至少同时含 Q 和 Y 时触发
+    q_pos = [pos for pos, kind in tokens if kind == "Q"]
+    y_pos = [pos for pos, kind in tokens if kind == "Y"]
+    if not q_pos or not y_pos:
+        return None
+    # 从首个 Q 出现的列头位置开始看后续列顺序
+    seq = [kind for pos, kind in tokens if pos >= q_pos[0]]
+    if len(seq) >= 4 and seq[:4] == ["Q", "Y", "Q", "Y"]:
+        return "interleaved"
+    if any(p > q_pos[0] for p in y_pos):
+        return "grouped"
+    return None
+
+
+def _merge_wrapped_labels(lines, resolver, sheet_name, alias, clean_fn):
+    """把「科目上半截 + 金额」后紧跟「科目下半截」的纯文字续行拼回原科目名。"""
+    def _is_leaf(lbl):
+        c = clean_fn(lbl)
+        if not c:
+            return False
+        return resolver.has_leaf(sheet_name, c) if resolver is not None else (c in alias)
+
+    # 先把「1,039,367,973.」后紧跟纯小数尾行「61」的跨行截断数字拼回一行
+    pre = []
+    for raw_ln in lines:
+        st = raw_ln.strip()
+        if pre and re.search(r",\d{3}\.\s*$", pre[-1]) and re.fullmatch(r"\d{1,2}", st):
+            pre[-1] = pre[-1].rstrip() + st
+        else:
+            pre.append(raw_ln)
+    lines = pre
+    out, i, n = [], 0, len(lines)
+    _num_lead = re.compile(r"\s+(?=(?:\(\s*-?\d[\d,]*(?:\.\d+)?\s*\)|-?\d[\d,]*(?:\.\d+)?|[-—–－](?:\s|$)))")
+    while i < n:
+        ln = lines[i]
+        m = _num_lead.search(ln)
+        if m and _numbers(ln[m.start():]):
+            lbl_head = ln[:m.start()].strip()
+            rest = ln[m.start():]
+            if lbl_head and re.search(r"[\u4e00-\u9fa5]", lbl_head) and not _is_leaf(lbl_head):
+                merged_lbl, used = lbl_head, 0
+                for step in (1, 2):
+                    if i + step >= n:
+                        break
+                    nxt = lines[i + step].strip()
+                    if (not nxt or len(clean_fn(nxt)) > 16 or _numbers(nxt)
+                            or _title_hit(nxt) or _is_leaf(nxt)
+                            or not re.search(r"[\u4e00-\u9fa5]", nxt)):
+                        break
+                    merged_lbl += nxt
+                    if _is_leaf(merged_lbl):
+                        used = step
+                        break
+                if used:
+                    out.append(merged_lbl + rest)
+                    i += used + 1
+                    continue
+                if i + 2 < n:
+                    nxt = lines[i + 1].strip()
+                    nxt2 = lines[i + 2].strip()
+                    m_tail = re.fullmatch(r"([^\d\s]+?)(?:\s+(\d{1,2}))?", nxt2)
+                    if (nxt and not re.search(r"[\u4e00-\u9fa5]", nxt) and _numbers(nxt)
+                            and m_tail and re.search(r"[\u4e00-\u9fa5]", m_tail.group(1))
+                            and len(clean_fn(m_tail.group(1))) <= 16 and not _title_hit(m_tail.group(1))
+                            and _is_leaf(lbl_head + m_tail.group(1))):
+                        r_fixed = (rest.strip() + m_tail.group(2)) if (m_tail.group(2) and rest.rstrip().endswith(".")) else rest.strip()
+                        out.append(f"{lbl_head}{m_tail.group(1)} {r_fixed} {nxt}")
+                        i += 3
+                        continue
+        elif not _numbers(re.sub(r"^\s*\d+[.、．]", "", ln)) and re.search(r"[\u4e00-\u9fa5]", ln) and not _is_leaf(ln) and not _title_hit(ln) and len(ln.strip()) <= 28:
+            # 「1.归属于母公司股东的」+「的」+「净利润(净亏损以“-”号 516,271 ...」类跨行折断标签前向合并
+            acc, merged_ok = ln.strip(), False
+            for step in (1, 2):
+                if i + step >= n:
+                    break
+                nxt = lines[i + step].strip()
+                if not nxt or _title_hit(nxt):
+                    break
+                if step == 1 and not re.search(r"[\u4e00-\u9fa5]", nxt) and _numbers(nxt) and i + 2 < n:
+                    nxt2 = lines[i + 2].strip()
+                    if (nxt2 and len(clean_fn(nxt2)) <= 16 and not _numbers(nxt2)
+                            and not _title_hit(nxt2) and re.search(r"[\u4e00-\u9fa5]", nxt2)
+                            and _is_leaf(acc + nxt2)):
+                        out.append(f"{acc}{nxt2} {nxt}")
+                        i += 3
+                        merged_ok = True
+                    break
+                m2 = _num_lead.search(nxt)
+                if m2 and _numbers(nxt[m2.start():]):
+                    nxt_head = nxt[:m2.start()].strip()
+                    comb = acc + nxt_head
+                    if nxt_head and _is_leaf(comb) and clean_fn(comb) != clean_fn(nxt_head):
+                        out.append(comb + nxt[m2.start():])
+                        i += step + 1
+                        merged_ok = True
+                    elif nxt_head and i + step + 1 < n:
+                        nxt2 = lines[i + step + 1].strip()
+                        if (nxt2 and len(clean_fn(nxt2)) <= 16 and not _numbers(nxt2)
+                                and not _title_hit(nxt2) and re.search(r"[\u4e00-\u9fa5]", nxt2)
+                                and _is_leaf(comb + nxt2)):
+                            out.append(comb + nxt2 + nxt[m2.start():])
+                            i += step + 2
+                            merged_ok = True
+                    break
+                if len(acc) + len(nxt) <= 40 and (not _is_leaf(nxt) or (_is_leaf(acc + nxt) and clean_fn(acc + nxt) != clean_fn(nxt))):
+                    acc += nxt
+                    if _is_leaf(acc):
+                        out.append(acc)
+                        i += step + 1
+                        merged_ok = True
+                        break
+                else:
+                    break
+            if merged_ok:
+                continue
+        out.append(ln)
+        i += 1
+    return out
+
+
+def _parse_sheet(pdf, pages, alias, want, year, sheet_name="", resolver=None, report_period="FY"):
+    """每张表每个科目取第一次出现；支持「科目一行、数字下一行」的版式，按路径上下文消歧。
+    支持：同页混排遇下表标题精准截断、pypdfium2 粘连行拆行、三季报 4 列优先取 1-9 月累计列、
+    邮储银行等「一、营业收入」区块内「小计」行自动归入营业收入。"""
     facts, seen = [], set()
     mult = 1
-    for p in pages:
-        txt = pdf.pages[p].extract_text() or ""
+    tracker = resolver.new_tracker(sheet_name) if resolver is not None else None
+    base_sheet = sheet_name[2:] if sheet_name.startswith("合并") else sheet_name
+    own_aliases = TITLES.get(base_sheet, ())
+    q3_cum_mode = None
+    interleaved_cons = False
+    in_rev_section = False
+    stop_sheet = False
+
+    def _pick_pair(vs):
+        if interleaved_cons:
+            return (vs[0] if vs else None), (vs[2] if len(vs) > 2 else None)
+        if q3_cum_mode == "interleaved":
+            return (vs[1] if len(vs) > 1 else None), (vs[3] if len(vs) > 3 else None)
+        if q3_cum_mode == "grouped":
+            return (vs[2] if len(vs) > 2 else None), (vs[3] if len(vs) > 3 else None)
+        if len(vs) >= 2:
+            return vs[0], vs[1]
+        return (vs[0], None) if vs else (None, None)
+
+    for idx_p, p in enumerate(pages):
+        if stop_sheet:
+            break
+        base_pg = _financial_page(pdf.pages[p])
+        txt_plumber = fix_glyphs(base_pg.extract_text() or "")
         # pdfplumber 会把「经营活动现金流入小计」这类长科目名和数字拆到不同行，
-        # 快速文字层（pypdfium2）的行更完整，优先用它
+        # 快速文字层（pypdfium2）的行更完整，优先用它（除非 pypdfium2 把整页粘成 1~3 条超长行）
         fl = pdftext.lines(getattr(pdf, "path", None), p) if getattr(pdf, "path", None) else None
-        if fl:
+        def complete_rows(lines):
+            return sum(bool(re.search(r"[\u4e00-\u9fa5]", ln)) and len(re.findall(r"\d,\d{3}", ln)) >= 2 for ln in lines)
+        pl_lines = txt_plumber.splitlines()
+        if idx_p > 0 and len(facts) >= 3:
+            pl_hdr = "".join(_norm_title(ln) for ln in pl_lines[:5])
+            if "母公司" in pl_hdr and "合并" not in pl_hdr:
+                stop_sheet = True
+                break
+        fl_other_idx = next((i for i, ln in enumerate(fl or ()) if _is_other_sheet_header(ln, base_sheet, has_facts=(len(facts) >= 3), seen=seen)), None)
+        pl_other_idx = next((i for i, ln in enumerate(pl_lines) if _is_other_sheet_header(ln, base_sheet, has_facts=(len(facts) >= 3), seen=seen)), None)
+        is_2up_merged = (fl_other_idx is not None and fl_other_idx >= 5 and (pl_other_idx is None or pl_other_idx < 5))
+        prefer_layout = bool(fl) and not is_2up_merged and (
+            complete_rows(pl_lines) >= complete_rows(fl) + 3
+            or (idx_p > 0 and fl_other_idx is not None)
+        )
+        if fl and not prefer_layout and not any(len(x) > 220 and len(re.findall(r"\d{1,3}(?:,\d{3})+", x)) >= 4 for x in fl):
+            raw_lines = fl
             txt = "\n".join(fl)
-        mult = _unit_mult(txt, mult)
+        else:
+            raw_lines = pl_lines
+            txt = txt_plumber
+        hdr_txt = txt
+        if idx_p == 0:
+            _raw_split = _split_glued_lines(raw_lines)
+            for _li, _ln in enumerate(_raw_split):
+                _hit = _title_hit(_ln)
+                if _hit and _hit in own_aliases:
+                    if any(re.search(r"\d,\d{3}", x) for x in _raw_split[_li + 1:]):
+                        hdr_txt = "\n".join(_raw_split[_li:])
+                    break
+        mult = _unit_mult(hdr_txt, mult)
+        page_has_decimals = len(re.findall(r"\d\.\d{2}(?:\D|$)", hdr_txt)) >= 3
+        if re.search(r"(?:本集团|合并(?:数)?)\s*(?:本行|本银行|本公司|母公司|公司(?:数)?)\s*(?:本集团|合并(?:数)?)\s*(?:本行|本银行|本公司|母公司|公司(?:数)?)", hdr_txt[:1200]):
+            interleaved_cons = True
+        if report_period == "Q3" and base_sheet in ("利润表", "现金流量表"):
+            detected_mode = _detect_q3_cum_mode(hdr_txt)
+            if detected_mode:
+                q3_cum_mode = detected_mode
+
+        footer_texts = {t for t, _chars in _footer_tokens(pdf.pages[p])}
+        raw_lines = [ln for ln in raw_lines if ln.strip() not in footer_texts]
+        lines = _merge_wrapped_labels(_split_glued_lines(raw_lines), resolver, sheet_name, alias, clean)
+        # 推断本页标准金额列数（2 列或 4 列），用于短行/空栏防左移错列（如华夏银行 2025 筹资流入空栏）
+        _col_lens = [len(_numbers(ln, keep_dash=True, mult=mult, page_has_decimals=page_has_decimals)) for ln in lines]
+        _n4 = sum(1 for c in _col_lens if c == 4)
+        _n2 = sum(1 for c in _col_lens if c == 2)
+        page_ncols = 4 if (interleaved_cons or q3_cum_mode or (_n4 >= 3 and _n4 >= _n2)) else (2 if _n2 >= 3 else 0)
+        _tbl_map_cache = None
+
+        def _align_short_row(clbl_key, orig_vals):
+            nonlocal _tbl_map_cache
+            if not page_ncols or (len(orig_vals) >= page_ncols and all(v is not None for v in orig_vals)):
+                return orig_vals
+            if _tbl_map_cache is None:
+                _tbl_map_cache = {}
+                try:
+                    for tb in (base_pg.extract_tables() or []):
+                        if not tb:
+                            continue
+                        nc = max(len(r) for r in tb)
+                        while nc > 0 and all(not (r[nc - 1] if nc - 1 < len(r) else "") or not str(r[nc - 1]).strip() for r in tb):
+                            nc -= 1
+                        if nc < page_ncols + 1:
+                            continue
+                        for r in tb:
+                            k0 = clean(str(r[0] or ""))
+                            if not k0 or k0 in _tbl_map_cache:
+                                continue
+                            cells = [re.sub(r"\s+", "", str(r[ci] or "")) if ci < len(r) else "" for ci in range(nc - page_ncols, nc)]
+                            parsed = []
+                            for cs in cells:
+                                if not cs or cs in ("-", "—", "–", "－", "/"):
+                                    parsed.append(None)
+                                else:
+                                    parsed.append(tonum(cs))
+                            if any(v is not None for v in parsed):
+                                _tbl_map_cache[k0] = parsed
+                except Exception:
+                    pass
+            hit_row = _tbl_map_cache.get(clbl_key)
+            if hit_row is not None and len(hit_row) == page_ncols:
+                return hit_row
+            return orig_vals
+        # A label and its two amounts can be split across PDFium lines. Only
+        # substitute a same-page layout line when it preserves more numeric fields.
+        def line_key(ln):
+            tokens = ln.split()
+            for nk in range(1, min(9, len(tokens)) + 1):
+                label = clean(" ".join(tokens[:nk]))
+                if label in alias:
+                    rest = " ".join(tokens[nk:])
+                    return alias[label], rest
+            return None, ""
+        alternatives = {}
+        if not is_2up_merged:
+            for ln in _merge_wrapped_labels(_split_glued_lines(pl_lines), resolver, sheet_name, alias, clean):
+                std, rest = line_key(ln)
+                vals = _numbers(rest, mult=mult, page_has_decimals=page_has_decimals)
+                if std and len(vals) >= 2 and all(v is not None for v in vals):
+                    alternatives.setdefault(std, (ln, vals))
+        for li, ln in enumerate(lines):
+            std, rest = line_key(ln)
+            alt = alternatives.get(std)
+            vals = _numbers(rest)
+            needed = (0, 2) if interleaved_cons else ((1, 3) if q3_cum_mode == "interleaved" else ((2, 3) if q3_cum_mode == "grouped" else (0, 1)))
+            complete = lambda vs: all(k < len(vs) and vs[k] is not None for k in needed)
+            if alt and not complete(vals) and complete(alt[1]):
+                lines[li] = alt[0]
+        # 若首页标题压在页中下方（前面是上一张表的尾部或股东公告），从本表标题行开始扫；
+        # 若 PDF 流把标题写在整页数据之后（标题下方无千分位数字，如国信证券 2015），保留全页不裁
+        start_i = 0
+        if idx_p == 0:
+            for li, ln in enumerate(lines):
+                hit = _title_hit(ln)
+                if hit and hit in own_aliases:
+                    if any(re.search(r"\d,\d{3}", x) for x in lines[li + 1:]):
+                        start_i = li + 1
+                    break
+
         pending = None
         carry = ""          # 上一行只有半截科目名（「经营活动产生 (使用) 的现金流量」）
-        for line in txt.splitlines():
-            line = line.strip()
-            if not line or len(line) > 200:
+        for line in lines[start_i:]:
+            if pending and not _clean_text_rest(line).strip(" ,，"):
                 continue
+            if not line or len(line) > 220:
+                continue
+            # 遇到另一张表标题（或已抓到数据后遇到母公司表标题），立即截断
+            if _is_other_sheet_header(line, base_sheet, has_facts=(len(facts) >= 3), seen=seen):
+                stop_sheet = True
+                break
             # 科目名被折成两行：上一行没数字，拼起来能对上别名就用拼后的
             if carry and not _numbers(carry):
                 joined = carry + line
-                if any(clean("".join(joined.split()[:k])) in alias for k in range(1, 6)):
+                if resolver is not None:
+                    if any(resolver.has_leaf(sheet_name, clean("".join(joined.split()[:k]))) for k in range(1, 6)):
+                        line = joined
+                elif any(clean("".join(joined.split()[:k])) in alias for k in range(1, 6)):
                     line = joined
                 carry = ""
             toks = line.split()
             matched = False
             for k in range(1, min(9, len(toks)) + 1):
-                name = clean("".join(toks[:k])[:40])
-                std = alias.get(name)
+                spaced_lbl = " ".join(toks[:k])
+                raw_lbl = "".join(toks[:k])[:40]
+                clbl = clean(spaced_lbl)
+                if tracker is not None:
+                    std = tracker.peek(spaced_lbl, clean)
+                else:
+                    std = alias.get(clbl)
+                # 邮储银行等版式：「一、营业收入」无数字，明细之后以「小计」列示总营业收入
+                if (std is None and in_rev_section and base_sheet == "利润表"
+                        and "营业收入" not in seen and clbl in ("小计", "收入小计", "营业收入小计")):
+                    std = "营业收入"
                 if not std or std not in want or std in seen:
                     continue
+                if tracker is not None:
+                    tracker.step(spaced_lbl, clean)
+                if (spaced_lbl.count("（") + spaced_lbl.count("(")) > (spaced_lbl.count("）") + spaced_lbl.count(")")):
+                    for _ei in range(k, min(len(toks), k + 6)):
+                        if re.search(r"[)）]$", toks[_ei]) and not re.search(r"\d", toks[_ei]):
+                            k = _ei + 1
+                            break
                 matched = True
-                vals = _numbers(" ".join(toks[k:]))
-                if vals:
+                eff_mult = 1 if std in item_paths.PER_SHARE_ITEMS else mult
+                vals = _numbers(" ".join(toks[k:]), keep_dash=(bool(q3_cum_mode) or interleaved_cons), mult=eff_mult, page_has_decimals=page_has_decimals)
+                if page_ncols and (len(vals) < page_ncols or any(v is None for v in vals)):
+                    vals = _align_short_row(clbl, vals)
+                v0, v1 = _pick_pair(vals)
+                ok0 = v0 is not None and abs(v0 * eff_mult) <= 1e14
+                ok1 = v1 is not None and abs(v1 * eff_mult) <= 1e14
+                if ok0 or ok1:
                     seen.add(std)
-                    facts.append((year, std, vals[0] * mult))
-                    if len(vals) >= 2:
-                        facts.append((year - 1, std, vals[1] * mult))
+                    if std == "营业收入":
+                        in_rev_section = False
+                    if ok0:
+                        facts.append((year, std, v0 * eff_mult, p + 1, sheet_name, raw_lbl, fmt_raw_val(v0, eff_mult), ""))
+                    if ok1:
+                        facts.append((year - 1, std, v1 * eff_mult, p + 1, sheet_name, raw_lbl, fmt_raw_val(v1, eff_mult), ""))
                     pending = None
                 else:
-                    pending = (std, mult)
+                    if std == "营业收入":
+                        in_rev_section = True
+                    pending = (std, eff_mult, raw_lbl)
                 break
             if matched:
                 continue
+            lbl_head = re.split(r"\s+\(?-?[\d,]+(?:\.\d+)?\)?", line, maxsplit=1)[0].strip()
+            if lbl_head and re.search(r"[\u4e00-\u9fa5]", lbl_head):
+                clh = clean(lbl_head)
+                if base_sheet == "利润表":
+                    if clh in ("营业收入", "营业总收入") and not _numbers(line):
+                        in_rev_section = True
+                    elif clh in ("营业支出", "营业总成本", "营业利润", "减值损失前营业利润"):
+                        in_rev_section = False
+                if tracker is not None:
+                    tracker.step(lbl_head, clean)
             if pending and line:
-                std, mult2 = pending
-                vals = _numbers(line)
-                if vals:
-                    seen.add(std)
-                    facts.append((year, std, vals[0] * mult2))
-                    if len(vals) >= 2:
-                        facts.append((year - 1, std, vals[1] * mult2))
-                    pending = None
+                std, mult2, raw_lbl2 = pending
+                if _is_continuation_val_line(line):
+                    vals = _numbers(line, keep_dash=(bool(q3_cum_mode) or interleaved_cons), mult=mult2, page_has_decimals=page_has_decimals)
+                    v0, v1 = _pick_pair(vals)
+                    if v0 is not None and abs(v0 * mult2) <= 1e14:
+                        seen.add(std)
+                        facts.append((year, std, v0 * mult2, p + 1, sheet_name, raw_lbl2, fmt_raw_val(v0, mult2), ""))
+                        if v1 is not None and abs(v1 * mult2) <= 1e14:
+                            facts.append((year - 1, std, v1 * mult2, p + 1, sheet_name, raw_lbl2, fmt_raw_val(v1, mult2), ""))
+                        pending = None
+                        continue
+                elif (len(line) <= 24 and not _title_hit(line)
+                        and not _numbers(line, mult=mult2, page_has_decimals=page_has_decimals)
+                        and re.search(r"[（()）“”\"'‘’]|^(?:(?:净?亏|净)?损(?:总额)?以|净?收益以|失以|损以|号填|填列|列）)", line)):
                     continue
+                else:
+                    pending = None
             if not _numbers(line) and len(line) <= 30:
                 carry = line        # 半截科目名，等下一行接上
     return facts
@@ -299,8 +638,10 @@ def _parse_sheet(pdf, pages, alias, want, year):
 def _year_fallback(pdf, path):
     """保险年报的封面可能没有标准年度行，退回到正文/文件名。"""
     # 1) 找「20XX年12月31日」
-    for i, pg in enumerate(pdf.pages[:150]):
-        t = pdftext.flat(pdf.path, i) or re.sub(r"\s+", "", pg.extract_text() or "")
+    fast_ps = pdftext.pages(pdf.path) if getattr(pdf, "path", None) else None
+    n_lim = min(150, len(fast_ps) if fast_ps is not None else len(pdf.pages))
+    for i in range(n_lim):
+        t = (pdftext.flat(pdf.path, i) or "") if fast_ps is not None else re.sub(r"\s+", "", pdf.pages[i].extract_text() or "")
         m = re.search(r"(20\d{2})年12月31日", t)
         if m:
             return int(m.group(1))
@@ -310,9 +651,73 @@ def _year_fallback(pdf, path):
 
 
 def _rows_by_coords(page, tol=10):
-    """按 y 坐标把词聚成行（保险报表的标签与数字常有 5-10px 错位）。"""
+    """按 y 坐标把词聚成行（保险报表的标签与数字常有 5-10px 错位）。
+    先用 3.5px 紧聚类成微行，区分纯标签微行与纯数字微行，避免贪心 tol=10 把上一行标题
+    和下一行数字错位合并（如中国人寿数字比中文标签高 7.2px、而行距 15px 导致全表下移一行）。"""
     words = page.extract_words()
+    if not words:
+        return []
     words.sort(key=lambda w: (w["top"], w["x0"]))
+    sublines = []
+    for w in words:
+        if sublines and abs(w["top"] - sublines[-1]["top"]) <= 3.5:
+            sublines[-1]["words"].append(w)
+        else:
+            sublines.append({"top": w["top"], "words": [w]})
+
+    def _kind(sl):
+        has_cn = any(re.search(r"[\u4e00-\u9fa5]", w["text"]) for w in sl["words"])
+        has_amt = any(
+            re.fullmatch(r"\(?-?[\d,]+(?:\.\d+)?\)?", w["text"].strip())
+            and ("," in w["text"] or "." in w["text"] or len(re.sub(r"\D", "", w["text"])) >= 3)
+            for w in sl["words"]
+        )
+        if has_cn and has_amt:
+            return "MIX"
+        if has_amt:
+            return "NUM"
+        if has_cn:
+            return "LBL"
+        return "OTH"
+
+    kinds = [_kind(sl) for sl in sublines]
+    # 统计纯数字微行与紧邻纯标签微行的上下间距，判断是否属于「数字在标签上方」版式（如中国人寿）
+    n_num = sum(k == "NUM" for k in kinds)
+    n_mix = sum(k == "MIX" for k in kinds)
+    if n_num >= 4 and n_num > n_mix:
+        below_gaps, above_gaps = [], []
+        for idx, k in enumerate(kinds):
+            if k != "NUM":
+                continue
+            t_cur = sublines[idx]["top"]
+            if idx + 1 < len(sublines) and kinds[idx + 1] == "LBL":
+                g = sublines[idx + 1]["top"] - t_cur
+                if 0 < g <= tol:
+                    below_gaps.append(g)
+            if idx - 1 >= 0 and kinds[idx - 1] == "LBL":
+                g = t_cur - sublines[idx - 1]["top"]
+                if 0 < g <= tol:
+                    above_gaps.append(g)
+        med_below = sorted(below_gaps)[len(below_gaps) // 2] if below_gaps else 99.0
+        med_above = sorted(above_gaps)[len(above_gaps) // 2] if above_gaps else 99.0
+        # 若数字到下方标签的中位间距更小（或同等数量下尾行数字紧接标签收尾），则按 (NUM, 下方 LBL) 配对
+        num_above_lbl = bool(below_gaps) and (med_below < med_above - 0.15 or len(below_gaps) > len(above_gaps))
+        rows = []
+        i = 0
+        while i < len(sublines):
+            if (num_above_lbl and kinds[i] == "NUM" and i + 1 < len(sublines)
+                    and kinds[i + 1] == "LBL" and sublines[i + 1]["top"] - sublines[i]["top"] <= tol):
+                rows.append({"top": sublines[i]["top"], "words": sublines[i]["words"] + sublines[i + 1]["words"]})
+                i += 2
+            elif (not num_above_lbl and kinds[i] == "LBL" and i + 1 < len(sublines)
+                    and kinds[i + 1] == "NUM" and sublines[i + 1]["top"] - sublines[i]["top"] <= tol):
+                rows.append({"top": sublines[i]["top"], "words": sublines[i]["words"] + sublines[i + 1]["words"]})
+                i += 2
+            else:
+                rows.append(sublines[i])
+                i += 1
+        return rows
+
     rows = []
     for w in words:
         if rows and abs(w["top"] - rows[-1]["top"]) <= tol:
@@ -322,33 +727,69 @@ def _rows_by_coords(page, tol=10):
     return rows
 
 
-def _parse_sheet_coords(pdf, pages, alias, want, year):
+def _parse_sheet_coords(pdf, pages, alias, want, year, sheet_name="", resolver=None, report_period="FY"):
     """坐标版：标签在左、金额在右（两栏报表靠这个救）。"""
     facts, seen = [], set()
     mult = 1
+    tracker = resolver.new_tracker(sheet_name) if resolver is not None else None
+    base_sheet = sheet_name[2:] if sheet_name.startswith("合并") else sheet_name
+    q3_cum_mode = None
+    stop_sheet = False
     for p in pages:
-        pg = pdf.pages[p]
-        mult = _unit_mult(pg.extract_text() or "", mult)
+        if stop_sheet:
+            break
+        pg = _financial_page(pdf.pages[p])
+        ptxt = fix_glyphs(pg.extract_text() or "")
+        mult = _unit_mult(ptxt, mult)
+        page_has_decimals = len(re.findall(r"\d\.\d{2}(?:\D|$)", ptxt)) >= 3
+        if report_period == "Q3" and base_sheet in ("利润表", "现金流量表"):
+            detected_mode = _detect_q3_cum_mode(ptxt)
+            if detected_mode:
+                q3_cum_mode = detected_mode
         for row in _rows_by_coords(pg):
-            label_parts, nums = [], []
+            full_line = " ".join(w["text"].strip() for w in sorted(row["words"], key=lambda x: x["x0"]))
+            if _is_other_sheet_header(full_line, base_sheet, has_facts=(len(facts) >= 3)):
+                stop_sheet = True
+                break
+            label_parts, nums, raw_toks = [], [], []
             for w in sorted(row["words"], key=lambda x: x["x0"]):
                 t = w["text"].strip()
                 if re.fullmatch(r"\(?-?[\d,]+(?:\.\d+)?\)?", t):
                     nums.append(tonum(t))
+                    raw_toks.append(t)
+                elif q3_cum_mode and t in ("-", "—", "–", "－") and label_parts:
+                    nums.append(0.0)
+                    raw_toks.append(t)
                 elif not nums:
                     label_parts.append(t)
-            label = clean("".join(label_parts)[:40])
-            std = alias.get(label)
+            raw_lbl = "".join(label_parts)[:40]
+            if tracker is not None:
+                std = tracker.step(raw_lbl, clean)
+            else:
+                std = alias.get(clean(raw_lbl))
             if not std or std not in want or std in seen:
                 continue
-            vals = [v for v in nums if v is not None]
-            vals = _trim_note_numbers(vals)
+            eff_mult = 1 if std in item_paths.PER_SHARE_ITEMS else mult
+            pairs = [(v, rt) for v, rt in zip(nums, raw_toks) if v is not None]
+            if eff_mult == 1 and page_has_decimals and std not in item_paths.PER_SHARE_ITEMS and pairs:
+                if re.fullmatch(r"\d{1,3}", pairs[0][1]) and 1 <= pairs[0][0] <= 200:
+                    pairs = pairs[1:]
+            vals = [v for v, _ in pairs]
+            if not q3_cum_mode:
+                vals = _trim_note_numbers(vals)
             if not vals:
                 continue
-            seen.add(std)
-            facts.append((year, std, vals[0] * mult))
-            if len(vals) >= 2:
-                facts.append((year - 1, std, vals[1] * mult))
+            if q3_cum_mode == "interleaved" and len(vals) >= 4:
+                v0, v1 = vals[1], vals[3]
+            elif q3_cum_mode == "grouped" and len(vals) >= 4:
+                v0, v1 = vals[2], vals[3]
+            else:
+                v0, v1 = vals[0], (vals[1] if len(vals) >= 2 else None)
+            if v0 is not None and abs(v0 * eff_mult) <= 1e14:
+                seen.add(std)
+                facts.append((year, std, v0 * eff_mult, p + 1, sheet_name, raw_lbl, fmt_raw_val(v0, eff_mult), ""))
+                if v1 is not None and abs(v1 * eff_mult) <= 1e14:
+                    facts.append((year - 1, std, v1 * eff_mult, p + 1, sheet_name, raw_lbl, fmt_raw_val(v1, eff_mult), ""))
     return facts
 
 
@@ -359,20 +800,31 @@ def parse(path, company=None, kind=None):
         company = os.path.splitext(os.path.basename(path))[0]
     with pdfplumber.open(path) as pdf:
         kind = kind or detect_kind(pdf, company=company)
+        resolver = item_paths.FIN_RESOLVERS[kind]
         alias, want = _meta(kind)
-        year = detect_report_year(pdf)
+        year, report_period = detect_report_period(pdf)
+        loc_map, _ = locate(pdf)
+        stmt_locs = [v[0] for v in loc_map.values() if v]
+        stmt_yr = infer_statement_year(pdf, stmt_locs)
+        orig_year = year
+        if stmt_yr is not None and (year is None or stmt_yr > year or abs(stmt_yr - year) >= 2):
+            year = stmt_yr
+        if stmt_locs and (orig_year is None or year != orig_year or report_period == "FY"):
+            _sp_yr, stmt_per = infer_statement_period(pdf, stmt_locs, target_year=year)
+            if stmt_per in ("Q1", "H1", "Q3"):
+                report_period = stmt_per
         if year is None:
             year = _year_fallback(pdf, path)
+            report_period = "FY"
         if year is None:
-            return pd.DataFrame(columns=["公司"] + BASE_COLS), ["无法识别报告年度"]
+            return pd.DataFrame(columns=["公司"] + PROV_COLS), ["无法识别报告年度"]
         report.append("类型: %s" % {"bank": "银行", "insurance": "保险", "securities": "证券"}[kind])
         for sheet in ("资产负债表", "利润表", "现金流量表"):
-            # 保险的资产负债表是严格两栏，多带一页会串；利润表常跨页，需要带上下一页
-            extend = (sheet != "资产负债表") if kind == "insurance" else True
-            pages = _find_pages(pdf, sheet, extend=extend)
+            pages = _find_pages(pdf, sheet, extend=True, loc_map=loc_map)
+            sh_full = "合并" + sheet
             if kind == "insurance":
-                got = _parse_sheet_coords(pdf, pages, alias, want, year)
-                got_text = _parse_sheet(pdf, pages, alias, want, year)
+                got = _parse_sheet_coords(pdf, pages, alias, want, year, sh_full, resolver=resolver, report_period=report_period)
+                got_text = _parse_sheet(pdf, pages, alias, want, year, sh_full, resolver=resolver, report_period=report_period)
                 if sheet == "资产负债表":
                     def _bs_ok(fs):
                         m = {(f[0], f[1]): f[2] for f in fs}
@@ -389,13 +841,21 @@ def parse(path, company=None, kind=None):
                             got.append(f)
                             have.add((f[0], f[1]))
             else:
-                got = _parse_sheet(pdf, pages, alias, want, year)
+                got = _parse_sheet(pdf, pages, alias, want, year, sh_full, resolver=resolver, report_period=report_period)
             facts.extend(got)
             report.append("%s: %d 页, 取到 %d 条" % (sheet, len(pages), len(got)))
 
-    df = pd.DataFrame(facts, columns=BASE_COLS)
+    df = pd.DataFrame(facts, columns=PROV_COLS)
     df.insert(0, "公司", company)
+    from .parse_postprocess import _unit_check
+    k = _unit_check(path, df, year, report_period=report_period)
+    if k != 1:
+        mask = ~df["标准项目"].isin(item_paths.PER_SHARE_ITEMS)
+        df.loc[mask, "金额"] = df.loc[mask, "金额"] * k
+        report.append("单位校正：按「主要会计数据」把报表金额 ×%g" % k)
     df.attrs["fin_kind"] = kind
+    df.attrs["period"] = report_period
+    df.attrs["report_year"] = year
     return df, report
 
 
@@ -406,6 +866,10 @@ def _normalize(df):
     """
     if df.empty:
         return df
+    def rounding_epsilon(y):
+        raw = " ".join(df.loc[df["年度"] == y, "原值"].astype(str)) if "原值" in df else ""
+        unit = max((m for label, m in (("千元",1000),("万元",10000),("百万元",1000000),("亿元",100000000)) if label in raw), default=1)
+        return max(1, 2 * unit)
     p = df.pivot_table(index="标准项目", columns="年度", values="金额", aggfunc="first")
     fixes = []
     for y in p.columns:
@@ -417,9 +881,9 @@ def _normalize(df):
             direct = abs(net - (total - tax))
             flipped = abs(net - (total - abs(tax)))
             negated = abs(net - (total - (-tax)))
-            if direct > 1 and flipped <= 1:
+            if direct > rounding_epsilon(y) and flipped <= rounding_epsilon(y):
                 fixes.append((y, "所得税费用", abs(tax)))
-            elif direct > 1 and negated <= 1:
+            elif direct > rounding_epsilon(y) and negated <= rounding_epsilon(y):
                 fixes.append((y, "所得税费用", -tax))
 
         a, l, e = v("总资产"), v("总负债"), v("所有者权益")
@@ -440,6 +904,7 @@ def _normalize(df):
             df.loc[mask, "金额"] = val
         else:
             row_d = {"公司": df["公司"].iloc[0], "年度": y, "标准项目": item, "金额": val}
+            row_d.update(_inherit_prov(df, y, ["总资产", "所有者权益"], "资产总计 − 股东权益合计"))
             df = pd.concat([df, pd.DataFrame([row_d])], ignore_index=True)
 
     # 3) 利润总额 = 营业利润 + 营业外收入 - 营业外支出
@@ -455,16 +920,16 @@ def _normalize(df):
         oi, oe = v("营业外收入"), v("营业外支出")
         if None in (op, total, oi, oe):
             continue
-        if abs(total - (op + oi - oe)) <= 1:
+        if abs(total - (op + oi - oe)) <= rounding_epsilon(y):
             continue
         oi_alts = [oi] + [float(p2.loc["营业外收入", yy]) for yy in p2.columns
                           if yy != y and "营业外收入" in p2.index
                           and pd.notna(p2.loc["营业外收入", yy])]
-        oe_alts = [oe, abs(oe)]
+        oe_alts = [oe, abs(oe), -oe]
         done = False
         for o in oi_alts:
             for e in oe_alts:
-                if abs(total - (op + o - e)) <= 1:
+                if abs(total - (op + o - e)) <= rounding_epsilon(y):
                     if o != oi:
                         repairs.append((y, "营业外收入", o))
                     if e != oe:
@@ -483,30 +948,39 @@ def finish(df):
     """兜底：股东权益没取到时用 资产-负债 补；经营现金流净额没取到时用流入-流出补。"""
     if df.empty:
         return df
+    _attrs = dict(df.attrs)
     p = df.pivot_table(index="标准项目", columns="年度", values="金额", aggfunc="first")
     add = []
     for y in p.columns:
         def v(k):
             return p.loc[k, y] if k in p.index and pd.notna(p.loc[k, y]) else None
         if v("所有者权益") is None and v("总资产") is not None and v("总负债") is not None:
-            add.append({"公司": df["公司"].iloc[0], "年度": y, "标准项目": "所有者权益",
-                        "金额": v("总资产") - v("总负债")})
+            add.append(dict({"公司": df["公司"].iloc[0], "年度": y, "标准项目": "所有者权益",
+                             "金额": v("总资产") - v("总负债")},
+                            **_inherit_prov(df, y, ["总资产", "总负债"], "资产总计 − 负债合计")))
         ci, co = v("经营现金流入"), v("经营现金流出")
         if v("经营现金流净额") is None and ci is not None and co is not None:
-            add.append({"公司": df["公司"].iloc[0], "年度": y, "标准项目": "经营现金流净额",
-                        "金额": ci - abs(co)})
+            add.append(dict({"公司": df["公司"].iloc[0], "年度": y, "标准项目": "经营现金流净额",
+                             "金额": ci - abs(co)},
+                            **_inherit_prov(df, y, ["经营现金流入", "经营现金流出"], "经营现金流入 − 经营现金流出")))
         # 证券公司「营业收入」常是分段标题，数字被下一行「手续费及佣金净收入」吃掉
         rev, tot = v("营业收入"), v("营业总收入")
         if tot and (rev is None or abs(rev) < abs(tot) * 0.5):
             m = (df["年度"] == y) & (df["标准项目"] == "营业收入")
+            pv = _inherit_prov(df, y, ["营业总收入"])
             if m.any():
                 df.loc[m, "金额"] = tot
+                if "页码" in df.columns:
+                    for pk, pv_v in pv.items():
+                        df.loc[m, pk] = pv_v
             else:
-                add.append({"公司": df["公司"].iloc[0], "年度": y, "标准项目": "营业收入",
-                            "金额": tot})
+                add.append(dict({"公司": df["公司"].iloc[0], "年度": y, "标准项目": "营业收入",
+                                 "金额": tot}, **pv))
     if add:
         df = pd.concat([df, pd.DataFrame(add)], ignore_index=True)
-    return _normalize(df)
+    df = _normalize(df)
+    df.attrs.update(_attrs)
+    return df
 
 
 def validate(df, tol=0.005):
